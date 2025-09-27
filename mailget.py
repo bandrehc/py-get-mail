@@ -4,18 +4,23 @@ import json
 import csv
 import argparse
 import socket
-import whois
 import dns.resolver
 import requests
 import urllib.robotparser as robotparser
 from urllib.parse import urljoin, urlparse
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from multiprocessing import cpu_count
+from tqdm import tqdm
 
 USER_AGENT = "EmailExposureAudit/1.0 (+security-research; contact=security@example.com)"
 HTTP_TIMEOUT = 8
 CRAWL_MAX_PAGES = 20
 CRAWL_MAX_DEPTH = 2
 RATE_LIMIT_SECONDS = 0.5
+
+# Calculate default workers: all CPUs minus 1, minimum 1
+DEFAULT_WORKERS = max(1, cpu_count() - 1)
 
 EMAIL_REGEX = re.compile(
     r"(?:mailto:)?([a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,})"
@@ -39,14 +44,21 @@ def normalize_email(s: str) -> str:
         x = pat.sub(rep, x)
     if x.lower().startswith("mailto:"):
         x = x[7:]
+    # Remove backslashes
+    x = x.replace("\\", "")
     return x.strip("<> ,;")
+
+def should_exclude_email(email: str) -> bool:
+    """Check if email should be excluded based on keywords."""
+    email_lower = email.lower()
+    return "abuse" in email_lower or "hosting" in email_lower or "hostmaster" in email_lower or "security@example" in email_lower
 
 def unique_emails(items):
     out = []
     seen = set()
     for e in items:
         e2 = e.lower()
-        if e2 not in seen:
+        if e2 not in seen and not should_exclude_email(e) and "@" in e and not e.endswith("@"):
             seen.add(e2)
             out.append(e)
     return out
@@ -83,21 +95,8 @@ def read_robots_txt(base_url):
 def extract_emails_from_text(text: str):
     raw = EMAIL_REGEX.findall(text or "")
     norm = [normalize_email(x) for x in raw]
-    norm = [e for e in norm if "@" in e and not e.endswith("@")]
+    norm = [e for e in norm if "@" in e and not e.endswith("@") and not should_exclude_email(e)]
     return unique_emails(norm)
-
-def whois_emails(domain):
-    out = []
-    try:
-        w = whois.whois(domain)
-        em = w.get("emails")
-        if isinstance(em, list):
-            out.extend(em)
-        elif isinstance(em, str):
-            out.append(em)
-    except Exception:
-        pass
-    return unique_emails([normalize_email(e) for e in out])
 
 def dns_soa_email(domain):
     try:
@@ -106,7 +105,7 @@ def dns_soa_email(domain):
         for r in ans:
             rname = str(r.rname).rstrip(".")
             email = rname.replace(".", "@", 1)
-            if "@" in email:
+            if "@" in email and not should_exclude_email(email):
                 return normalize_email(email)
     except Exception:
         return None
@@ -265,11 +264,11 @@ def categorize_emails(emails, domain):
         "external": unique_emails(external),
     }
 
-def audit_domain(domain: str):
-    print(f"Auditing domain: {domain}")
+def audit_domain(domain: str, show_progress: bool = True):
+    if show_progress:
+        print(f"Auditing domain: {domain}")
     
     sources = {
-        "whois": [],
         "soa_rname": [],
         "dmarc": [],
         "spf": [],
@@ -278,8 +277,6 @@ def audit_domain(domain: str):
         "web_sitemap": [],
     }
 
-    sources["whois"] = whois_emails(domain)
-    
     soa = dns_soa_email(domain)
     sources["soa_rname"] = [soa] if soa else []
     
@@ -315,7 +312,7 @@ def audit_domain(domain: str):
 
 def audit_single_domain(domain: str, verbose: bool = False):
     try:
-        external_emails, top_source = audit_domain(domain)
+        external_emails, top_source = audit_domain(domain, show_progress=True)
         
         if verbose:
             print(f"\nResults for {domain}:")
@@ -338,8 +335,24 @@ def audit_single_domain(domain: str, verbose: bool = False):
             'top_source': 'error'
         }
 
-def process_file(input_file: str, output_file: str, verbose: bool = False):
-    """Process domains from input file and save results to CSV."""
+def process_domain_worker(domain: str):
+    """Worker function for parallel processing."""
+    try:
+        external_emails, top_source = audit_domain(domain, show_progress=False)
+        return {
+            'domain': domain,
+            'emails': external_emails,
+            'top_source': top_source
+        }
+    except Exception as e:
+        return {
+            'domain': domain,
+            'emails': [],
+            'top_source': 'error'
+        }
+
+def process_file(input_file: str, output_file: str, verbose: bool = False, workers: int = None):
+    """Process domains from input file and save results to CSV with parallel execution."""
     input_path = Path(input_file)
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_file}")
@@ -350,35 +363,56 @@ def process_file(input_file: str, output_file: str, verbose: bool = False):
     if not domains:
         raise ValueError("No domains found in input file")
     
-    results = []
+    # Use default workers if not specified
+    if workers is None:
+        workers = DEFAULT_WORKERS
+    
     total_domains = len(domains)
+    total_emails_count = 0
+    domains_with_emails_count = 0
     
-    print(f"Processing {total_domains} domains...")
+    print(f"Processing {total_domains} domains with {workers} parallel workers...")
+    print(f"(Using {workers} of {cpu_count()} available CPU cores)")
+    print(f"Writing results in real-time to: {output_file}")
     
-    for i, domain in enumerate(domains, 1):
-        print(f"[{i}/{total_domains}] Processing {domain}...")
-        result = audit_single_domain(domain, verbose)
-        results.append(result)
-        
-        # Rate limiting between domains
-        if i < total_domains:
-            time.sleep(1)
-    
-    # Write results to CSV
+    # Open CSV file for writing immediately with headers
     with open(output_file, 'w', newline='', encoding='utf-8') as csvfile:
         writer = csv.writer(csvfile)
         writer.writerow(['domain', 'external_emails', 'top_source_method'])
+        csvfile.flush()  # Ensure header is written immediately
         
-        for result in results:
-            emails_str = ';'.join(result['emails']) if result['emails'] else ''
-            writer.writerow([result['domain'], emails_str, result['top_source']])
+        # Parallel processing with progress bar
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {executor.submit(process_domain_worker, domain): domain for domain in domains}
+            
+            with tqdm(total=total_domains, desc="Processing domains", unit="domain") as pbar:
+                for future in as_completed(futures):
+                    domain = futures[future]
+                    try:
+                        result = future.result()
+                        
+                        # Write result immediately to CSV
+                        emails_str = ';'.join(result['emails']) if result['emails'] else ''
+                        writer.writerow([result['domain'], emails_str, result['top_source']])
+                        csvfile.flush()  # Force write to disk immediately
+                        
+                        # Update statistics
+                        if result['emails']:
+                            total_emails_count += len(result['emails'])
+                            domains_with_emails_count += 1
+                        
+                        if verbose:
+                            tqdm.write(f"✓ {domain}: {len(result['emails'])} emails found → written to CSV")
+                    except Exception as e:
+                        tqdm.write(f"✗ Error processing {domain}: {e}")
+                        # Write error result to CSV
+                        writer.writerow([domain, '', 'error'])
+                        csvfile.flush()
+                    
+                    pbar.update(1)
     
-    print(f"\nResults saved to: {output_file}")
-    
-    # Summary
-    total_emails = sum(len(r['emails']) for r in results)
-    domains_with_emails = sum(1 for r in results if r['emails'])
-    print(f"Summary: {total_emails} emails found across {domains_with_emails}/{total_domains} domains")
+    print(f"\n✓ Results saved to: {output_file}")
+    print(f"Summary: {total_emails_count} emails found across {domains_with_emails_count}/{total_domains} domains")
 
 def main():
     parser = argparse.ArgumentParser(
@@ -389,6 +423,7 @@ Examples:
   %(prog)s example.com
   %(prog)s --input-file domains.txt --output results.csv
   %(prog)s --input-file domains.txt --output results.csv --verbose
+  %(prog)s --input-file domains.txt --workers 8
         """
     )
     
@@ -402,6 +437,8 @@ Examples:
                        help='Show detailed output')
     parser.add_argument('--json', action='store_true',
                        help='Output results in JSON format (single domain only)')
+    parser.add_argument('--workers', '-w', type=int, default=None,
+                       help=f'Number of parallel workers (default: {DEFAULT_WORKERS} = CPU cores - 1)')
     
     args = parser.parse_args()
     
@@ -423,7 +460,7 @@ Examples:
                     print("No external emails found.")
         
         elif args.input_file:
-            process_file(args.input_file, args.output, args.verbose)
+            process_file(args.input_file, args.output, args.verbose, args.workers)
     
     except KeyboardInterrupt:
         print("\nOperation cancelled by user")

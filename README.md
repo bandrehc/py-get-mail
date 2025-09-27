@@ -1,10 +1,10 @@
 # Email Exposure Audit Tool
 
-A simple command-line tool for discovering publicly exposed email addresses associated with domains through various sources including WHOIS records, DNS records, security.txt files, and web crawling.
+A simple command-line tool for discovering publicly exposed email addresses associated with domains through various sources including DNS records, security.txt files, and web crawling.
 
 ## Features
 
-- Multi-source email discovery (WHOIS, DNS SOA, DMARC, SPF, security.txt, web crawling)
+- Multi-source email discovery (DNS SOA, DMARC, SPF, security.txt, web crawling)
 - Batch processing from input files
 - CSV output with source attribution
 - Rate limiting and robots.txt compliance
@@ -31,6 +31,7 @@ python email_audit.py example.com --json
 ```bash
 python email_audit.py --input-file domains.txt
 python email_audit.py --input-file domains.txt --output results.csv --verbose
+python email_audit.py --input-file domains.txt --output results.csv --verbose --workers 10
 ```
 
 ### Input File Format
@@ -52,11 +53,11 @@ The tool generates a CSV file with three columns:
 - --output, -o: Output CSV file path (default: email_audit_results.csv)
 - --verbose, -v: Show detailed output during processing
 - --json: Output single domain results in JSON format
+- --workers: Custom number of workers to perform the task
 
 ### Discovery Methods
 The tool searches for email addresses through:
 
-- WHOIS Records: Domain registration information
 - DNS SOA: Start of Authority RNAME field
 - DMARC Records: Policy reporting addresses
 - SPF Records: Sender Policy Framework data
